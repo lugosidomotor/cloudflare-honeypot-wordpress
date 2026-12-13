@@ -2,75 +2,118 @@ import assert from 'node:assert/strict';
 import { readFileSync } from 'node:fs';
 import { test } from 'node:test';
 import { createClient } from '../src/cloudflare.mjs';
-import { buildTrapExpression } from '../src/trap.mjs';
-import { REFS, desiredRules, loadSpec, setup } from '../scripts/setup.mjs';
+import { buildTrapExpressions } from '../src/trap.mjs';
+import { LEGACY_REFS, REFS, desiredRules, loadSpec, setup } from '../scripts/setup.mjs';
 import { teardown } from '../scripts/teardown.mjs';
 import { mockCloudflare } from './mock-cloudflare.mjs';
 
-const trapExpression = buildTrapExpression(loadSpec());
-const run = (cf, options = {}) => setup({ client: createClient({ token: 't', fetch: cf.fetch }), accountId: 'acc', zoneId: 'zone', trapExpression, ...options });
+const expressions = buildTrapExpressions(loadSpec());
+const client = (cf) => createClient({ token: 't', fetch: cf.fetch, sleep: async () => {} });
+const run = (cf, options = {}) => setup({ client: client(cf), accountId: 'acc', zoneId: 'zone', expressions, ...options });
+const noLists = () => mockCloudflare({ lists: [] });
+const A = 'a'.repeat(32);
+const B = 'b'.repeat(32);
 const existingRules = () => [
-  { id: 'a'.repeat(32), ref: 'a'.repeat(32), description: 'Existing allow', action: 'skip', expression: '(ip.src eq 192.0.2.1)' },
-  { id: 'b'.repeat(32), ref: 'b'.repeat(32), description: 'Existing geo block', action: 'block', expression: '(ip.geoip.continent eq "AN")' },
+  { id: A, ref: A, description: 'Barion allow', action: 'skip', expression: '(ip.src eq 192.0.2.1)' },
+  { id: B, ref: B, description: 'Geo block', action: 'block', expression: '(ip.geoip.continent eq "AN")' },
 ];
+const refs = (cf) => cf.state.ruleset.rules.map((r) => r.ref);
+const ORDER = [REFS.trapBan, REFS.trapBlock, REFS.banBlock, REFS.banChallenge];
 
-test('rule definitions: trial mode, block mode, home-country challenge', () => {
-  const trial = desiredRules({ listName: 'honeypot_ban', mode: 'challenge', homeCountry: 'HU', trapExpression });
-  assert.deepEqual(trial.map((r) => [r.ref, r.action]), [[REFS.block, 'managed_challenge'], [REFS.challenge, 'managed_challenge'], [REFS.trap, 'block']]);
-  assert.equal(trial[0].expression, '(ip.src in $honeypot_ban and not cf.client.bot and ip.geoip.country ne "HU")');
-  assert.equal(trial[1].expression, '(ip.src in $honeypot_ban and not cf.client.bot and ip.geoip.country eq "HU")');
-  assert.deepEqual(trial[2].action_parameters.response, { status_code: 404, content_type: 'text/plain', content: 'Not Found' });
+test('rule definitions: order, allowlist exclusion, trial / block mode, home country', () => {
+  const trial = desiredRules({ banList: 'honeypot_ban', allowList: 'honeypot_allow', mode: 'challenge', homeCountry: 'HU', expressions });
+  assert.deepEqual(trial.map((r) => [r.ref, r.action]), [[REFS.trapBan, 'block'], [REFS.trapBlock, 'block'], [REFS.banBlock, 'managed_challenge'], [REFS.banChallenge, 'managed_challenge']]);
+  assert.equal(trial[2].expression, '(ip.src in $honeypot_ban and not ip.src in $honeypot_allow and not cf.client.bot and ip.geoip.country ne "HU")');
+  assert.equal(trial[3].expression, '(ip.src in $honeypot_ban and not ip.src in $honeypot_allow and not cf.client.bot and ip.geoip.country eq "HU")');
+  assert.equal(trial[0].expression, expressions.ban);
+  assert.equal(trial[1].expression, expressions.block);
+  assert.deepEqual(trial[0].action_parameters.response, { status_code: 404, content_type: 'text/plain', content: 'Not Found' });
 
-  const block = desiredRules({ listName: 'honeypot_ban', mode: 'block', homeCountry: '', trapExpression });
-  assert.deepEqual(block.map((r) => [r.ref, r.action]), [[REFS.block, 'block'], [REFS.trap, 'block']]);
-  assert.equal(block[0].expression, '(ip.src in $honeypot_ban and not cf.client.bot)');
+  const block = desiredRules({ banList: 'honeypot_ban', allowList: 'honeypot_allow', mode: 'block', homeCountry: '', expressions });
+  assert.deepEqual(block.map((r) => r.ref), [REFS.trapBan, REFS.trapBlock, REFS.banBlock]);
+  assert.equal(block[2].action, 'block');
 
-  assert.throws(() => desiredRules({ listName: 'bad-name', mode: 'block', trapExpression }), /Invalid list name/);
-  assert.throws(() => desiredRules({ listName: 'x', mode: 'block', homeCountry: 'Hungary', trapExpression }), /Invalid home country/);
-  assert.throws(() => desiredRules({ listName: 'x', mode: 'log', trapExpression }), /Invalid mode/);
+  assert.throws(() => desiredRules({ banList: 'bad-name', allowList: 'x', mode: 'block', expressions }), /Invalid list name/);
+  assert.throws(() => desiredRules({ banList: 'x', allowList: 'y', mode: 'block', homeCountry: 'Hungary', expressions }), /Invalid home country/);
+  assert.throws(() => desiredRules({ banList: 'x', allowList: 'y', mode: 'log', expressions }), /Invalid mode/);
 });
 
-test('fresh zone: creates the list and the entrypoint with the three rules', async () => {
-  const cf = mockCloudflare();
-  const result = await run(cf, { homeCountry: 'HU' });
-  assert.equal(result.listCreated, true);
-  assert.equal(cf.state.lists[0].name, 'honeypot_ban');
-  assert.deepEqual(cf.state.ruleset.rules.map((r) => r.ref), [REFS.block, REFS.challenge, REFS.trap]);
-  assert.equal(result.trapRuleId, cf.state.ruleset.rules[2].id);
+test('fresh zone: creates both lists, seeds the allowlist, creates the entrypoint', async () => {
+  const cf = noLists();
+  const result = await run(cf, { homeCountry: 'HU', allow: ['203.0.113.10', '198.51.100.7/24'] });
+  assert.deepEqual(cf.state.lists.map((l) => l.name), ['honeypot_ban', 'honeypot_allow']);
+  assert.deepEqual(cf.state.items[result.allowListId].map((i) => i.ip), ['203.0.113.10', '198.51.100.0/24']);
+  assert.deepEqual(refs(cf), ORDER);
+  assert.equal(result.trapRuleId, cf.state.ruleset.rules[0].id);
+  assert.ok(result.changes.includes('allowlisted 203.0.113.10, 198.51.100.0/24'));
 });
 
-test('existing rules: inserted at the top in order, other rules untouched; rerun only updates', async () => {
-  const cf = mockCloudflare({ rules: existingRules() });
+test('default placement: after the existing rules (allow / skip rules keep working); rerun only updates', async () => {
+  const cf = mockCloudflare({ lists: [], rules: existingRules() });
   await run(cf, { homeCountry: 'HU' });
-  assert.deepEqual(cf.state.ruleset.rules.map((r) => r.ref), [REFS.block, REFS.challenge, REFS.trap, 'a'.repeat(32), 'b'.repeat(32)]);
+  assert.deepEqual(refs(cf), [A, B, ...ORDER]);
   const ids = cf.state.ruleset.rules.map((r) => r.id);
 
-  const second = await run(cf, { homeCountry: 'HU', mode: 'block' });
-  assert.deepEqual(second.changes, [`updated ${REFS.block}`, `updated ${REFS.challenge}`, `updated ${REFS.trap}`]);
-  assert.deepEqual(cf.state.ruleset.rules.map((r) => r.id), ids, 'no duplicates, same rules');
-  assert.equal(cf.state.ruleset.rules[0].action, 'block');
-  assert.equal(cf.state.lists.length, 1, 'list reused');
+  const second = await run(cf, { homeCountry: 'HU', mode: 'block', allow: ['203.0.113.10'] });
+  assert.deepEqual(second.changes.filter((c) => c.startsWith('updated')), ORDER.map((r) => `updated ${r}`));
+  assert.deepEqual(cf.state.ruleset.rules.map((r) => r.id), ids, 'same rules, no duplicates');
+  assert.equal(cf.state.lists.length, 2, 'lists reused');
+  const third = await run(cf, { homeCountry: 'HU', mode: 'block', allow: ['203.0.113.10'] });
+  assert.ok(!third.changes.some((c) => c.startsWith('allowlisted')), 'allowlist seeding is idempotent');
 });
 
-test('position=bottom appends after the existing rules; dropping the home country removes its rule', async () => {
-  const cf = mockCloudflare({ rules: existingRules() });
-  await run(cf, { homeCountry: 'HU', position: 'bottom' });
-  assert.deepEqual(cf.state.ruleset.rules.map((r) => r.ref), ['a'.repeat(32), 'b'.repeat(32), REFS.block, REFS.challenge, REFS.trap]);
-  const result = await run(cf, { homeCountry: '' });
-  assert.ok(result.changes.includes(`deleted ${REFS.challenge}`));
-  assert.ok(!cf.state.ruleset.rules.some((r) => r.ref === REFS.challenge));
-});
-
-test('teardown removes only the honeypot rules, and the list on request', async () => {
-  const cf = mockCloudflare({ rules: existingRules() });
+test('updates restore the documented order, wherever the rules were moved', async () => {
+  const cf = mockCloudflare({ lists: [], rules: existingRules() });
   await run(cf, { homeCountry: 'HU' });
-  const removed = await teardown({ client: createClient({ token: 't', fetch: cf.fetch }), accountId: 'acc', zoneId: 'zone', deleteList: true });
-  assert.deepEqual(removed, [REFS.block, REFS.challenge, REFS.trap, 'list honeypot_ban']);
-  assert.deepEqual(cf.state.ruleset.rules.map((r) => r.ref), ['a'.repeat(32), 'b'.repeat(32)]);
+  const rs = cf.state.ruleset.rules;
+  rs.unshift(...rs.splice(rs.findIndex((r) => r.ref === REFS.banChallenge), 1)); // someone dragged it to the top
+  await run(cf, { homeCountry: 'HU' });
+  assert.deepEqual(refs(cf), [A, B, ...ORDER]);
+});
+
+test('position=top puts the honeypot rules first; dropping the home country removes its rule', async () => {
+  const cf = mockCloudflare({ lists: [], rules: existingRules() });
+  await run(cf, { homeCountry: 'HU', position: 'top' });
+  assert.deepEqual(refs(cf), [...ORDER, A, B]);
+  const result = await run(cf, { homeCountry: '', position: 'top' });
+  assert.ok(result.changes.includes(`deleted ${REFS.banChallenge}`));
+  assert.deepEqual(refs(cf), [REFS.trapBan, REFS.trapBlock, REFS.banBlock, A, B]);
+});
+
+test('v1 installation is migrated: the old trap rule keeps its ID (TRAP_RULE_ID stays valid)', async () => {
+  const legacy = Object.keys(LEGACY_REFS)[0];
+  const cf = mockCloudflare({
+    lists: [],
+    rules: [
+      { id: 'c'.repeat(32), ref: REFS.banBlock, description: 'old ban', action: 'managed_challenge', expression: '(ip.src in $honeypot_ban and not cf.client.bot)' },
+      { id: 'd'.repeat(32), ref: legacy, description: 'old trap', action: 'block', expression: '(x)' },
+      ...existingRules(),
+    ],
+  });
+  const result = await run(cf, { homeCountry: '' });
+  assert.equal(result.trapRuleId, 'd'.repeat(32));
+  assert.ok(result.changes.includes(`migrated ${legacy} → ${REFS.trapBan}`));
+  assert.deepEqual(refs(cf), [A, B, legacy, REFS.trapBlock, REFS.banBlock]);
+  const migrated = cf.state.ruleset.rules.find((r) => r.id === 'd'.repeat(32));
+  assert.equal(migrated.expression, expressions.ban, 'the old trap rule now carries the ban-tier expression');
+  assert.match(cf.state.ruleset.rules.find((r) => r.ref === REFS.banBlock).expression, /not ip\.src in \$honeypot_allow/);
+
+  const again = await run(cf, { homeCountry: '' });
+  assert.equal(again.trapRuleId, 'd'.repeat(32), 'still recognised on later runs');
+  assert.equal(cf.state.ruleset.rules.length, 5, 'no duplicate trap rule');
+});
+
+test('teardown removes only the honeypot rules, and both lists on request', async () => {
+  const cf = mockCloudflare({ lists: [], rules: existingRules() });
+  await run(cf, { homeCountry: 'HU' });
+  const removed = await teardown({ client: client(cf), accountId: 'acc', zoneId: 'zone', deleteLists: true });
+  assert.deepEqual(removed, [...ORDER, 'list honeypot_ban', 'list honeypot_allow']);
+  assert.deepEqual(refs(cf), [A, B]);
   assert.equal(cf.state.lists.length, 0);
 });
 
-test('README shows exactly the generated trap expression', () => {
+test('README shows exactly the generated trap expressions', () => {
   const readme = readFileSync(new URL('../README.md', import.meta.url), 'utf8');
-  assert.ok(readme.includes(trapExpression), 'run `npm run expression` and update the README');
+  assert.ok(readme.includes(expressions.ban), 'run `npm run expression` and update the README (ban)');
+  assert.ok(readme.includes(expressions.block), 'run `npm run expression` and update the README (block)');
 });

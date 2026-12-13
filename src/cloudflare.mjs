@@ -11,6 +11,13 @@ export class CloudflareError extends Error {
   }
 }
 
+/**
+ * True if a list write was rejected because another bulk operation is still running (one per account).
+ */
+export function isBusyError(error) {
+  return /bulk operation|outstanding|pending operation/i.test(String(error?.message || ''));
+}
+
 const EVENTS_QUERY = `query HoneypotEvents($zone: String!, $since: Time!, $until: Time!, $rules: [String!], $limit: Int!) {
   viewer {
     zones(filter: { zoneTag: $zone }) {
@@ -27,7 +34,9 @@ const EVENTS_QUERY = `query HoneypotEvents($zone: String!, $since: Time!, $until
   }
 }`;
 
-export function createClient({ token, fetch: doFetch = globalThis.fetch, base = 'https://api.cloudflare.com/client/v4' } = {}) {
+const defaultSleep = (ms) => new Promise((resolve) => setTimeout(resolve, ms));
+
+export function createClient({ token, fetch: doFetch = globalThis.fetch, base = 'https://api.cloudflare.com/client/v4', sleep = defaultSleep } = {}) {
   if (!token) {
     throw new Error('Cloudflare API token missing');
   }
@@ -54,6 +63,21 @@ export function createClient({ token, fetch: doFetch = globalThis.fetch, base = 
     return json;
   }
 
+  async function graphql(query, variables) {
+    const res = await doFetch(`${base}/graphql`, { method: 'POST', headers, body: JSON.stringify({ query, variables }) });
+    let json;
+    try {
+      json = await res.json();
+    } catch {
+      throw new CloudflareError(`GraphQL: HTTP ${res.status}, response is not JSON`, { status: res.status });
+    }
+    if (!res.ok || (Array.isArray(json.errors) && json.errors.length)) {
+      const detail = (json.errors || []).map((e) => e.message).join('; ') || `HTTP ${res.status}`;
+      throw new CloudflareError(`GraphQL: ${detail}`, { status: res.status, errors: json.errors });
+    }
+    return json.data;
+  }
+
   return {
     call,
 
@@ -66,10 +90,18 @@ export function createClient({ token, fetch: doFetch = globalThis.fetch, base = 
       return (await call('POST', `/accounts/${accountId}/rules/lists`, { body: { name, kind: 'ip', description } })).result;
     },
 
+    async getList(accountId, listId) {
+      return (await call('GET', `/accounts/${accountId}/rules/lists/${listId}`)).result;
+    },
+
+    async updateListDescription(accountId, listId, description) {
+      return (await call('PUT', `/accounts/${accountId}/rules/lists/${listId}`, { body: { description: description.slice(0, 500) } })).result;
+    },
+
     async listItems(accountId, listId) {
       const out = [];
       let cursor;
-      for (let page = 0; page < 50; page++) {
+      for (let page = 0; page < 25; page++) {
         const res = await call('GET', `/accounts/${accountId}/rules/lists/${listId}/items`, { query: { per_page: 500, cursor } });
         out.push(...(res.result || []));
         cursor = res.result_info?.cursors?.after;
@@ -77,15 +109,11 @@ export function createClient({ token, fetch: doFetch = globalThis.fetch, base = 
           return out;
         }
       }
-      throw new CloudflareError('List pagination did not finish (more than 50 pages)');
+      throw new CloudflareError('List pagination did not finish (more than 25 pages)');
     },
 
     async appendItems(accountId, listId, items) {
       return (await call('POST', `/accounts/${accountId}/rules/lists/${listId}/items`, { body: items })).result?.operation_id;
-    },
-
-    async replaceItems(accountId, listId, items) {
-      return (await call('PUT', `/accounts/${accountId}/rules/lists/${listId}/items`, { body: items })).result?.operation_id;
     },
 
     async deleteItems(accountId, listId, ids) {
@@ -93,29 +121,50 @@ export function createClient({ token, fetch: doFetch = globalThis.fetch, base = 
     },
 
     /**
-     * Security events of the given rules in [since, until).
+     * Polls an asynchronous list operation: 'completed', 'failed' (with error) or 'pending' (still running).
      */
-    async firewallEvents(zoneId, { since, until, ruleIds, limit = 1000 }) {
-      const res = await doFetch(`${base}/graphql`, {
-        method: 'POST',
-        headers,
-        body: JSON.stringify({ query: EVENTS_QUERY, variables: { zone: zoneId, since, until, rules: ruleIds, limit } }),
-      });
-      let json;
-      try {
-        json = await res.json();
-      } catch {
-        throw new CloudflareError(`GraphQL: HTTP ${res.status}, response is not JSON`, { status: res.status });
+    async waitForOperation(accountId, operationId, { attempts = 5, delayMs = 1000 } = {}) {
+      if (!operationId) {
+        return { status: 'unknown' };
       }
-      if (!res.ok || (Array.isArray(json.errors) && json.errors.length)) {
-        const detail = (json.errors || []).map((e) => e.message).join('; ') || `HTTP ${res.status}`;
-        throw new CloudflareError(`GraphQL: ${detail}`, { status: res.status, errors: json.errors });
+      for (let i = 0; i < attempts; i++) {
+        if (i > 0) {
+          await sleep(delayMs);
+        }
+        const res = await call('GET', `/accounts/${accountId}/rules/lists/bulk_operations/${operationId}`);
+        const status = res.result?.status;
+        if (status === 'completed' || status === 'failed') {
+          return { status, error: res.result?.error };
+        }
       }
-      const zone = json.data?.viewer?.zones?.[0];
-      if (!zone) {
-        throw new CloudflareError('GraphQL: zone not found or not accessible with this token');
+      return { status: 'pending' };
+    },
+
+    /**
+     * Security events of the given rules in [since, until), paginated by time (max `maxPages` pages).
+     * The dataset is adaptively sampled: under heavy load individual events can be missing.
+     */
+    async firewallEvents(zoneId, { since, until, ruleIds, limit = 1000, maxPages = 5 }) {
+      const events = [];
+      let from = since;
+      for (let page = 0; page < maxPages; page++) {
+        const data = await graphql(EVENTS_QUERY, { zone: zoneId, since: from, until, rules: ruleIds, limit });
+        const zone = data?.viewer?.zones?.[0];
+        if (!zone) {
+          throw new CloudflareError('GraphQL: zone not found or not accessible with this token');
+        }
+        const batch = zone.firewallEventsAdaptive || [];
+        events.push(...batch);
+        if (batch.length < limit) {
+          return { events, truncated: false };
+        }
+        const last = batch[batch.length - 1].datetime;
+        if (last === from) {
+          return { events, truncated: true }; // A whole page within one second: cannot advance safely.
+        }
+        from = last; // Inclusive: boundary events may repeat; the planner deduplicates per source.
       }
-      return zone.firewallEventsAdaptive || [];
+      return { events, truncated: true };
     },
   };
 }

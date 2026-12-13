@@ -111,6 +111,38 @@ export function covers(outer, inner) {
   return Boolean(c) && c.v === outer.v && c.bits >= outer.bits && (c.net & mask(outer.v, outer.bits)) === outer.net;
 }
 
+/**
+ * True if the two parsed CIDRs share at least one address.
+ */
+export function overlaps(a, b) {
+  return Boolean(a && b) && a.v === b.v && (covers(a, b) || covers(b, a));
+}
+
+/**
+ * Index of CIDRs for near-constant-time "is this network covered?" checks: one hash set per distinct
+ * prefix length (in practice /32, /64, /128 and a few manual ranges), instead of scanning every entry.
+ */
+export function buildIndex(cidrs) {
+  const sets = new Map();
+  for (const c of cidrs) {
+    if (!c) {
+      continue;
+    }
+    const key = `${c.v}/${c.bits}`;
+    if (!sets.has(key)) {
+      sets.set(key, { v: c.v, bits: c.bits, nets: new Set() });
+    }
+    sets.get(key).nets.add(c.net.toString(16));
+  }
+  const groups = [...sets.values()];
+  return {
+    size: groups.reduce((n, g) => n + g.nets.size, 0),
+    covers(target) {
+      return groups.some((g) => g.v === target.v && g.bits <= target.bits && g.nets.has((target.net & mask(g.v, g.bits)).toString(16)));
+    },
+  };
+}
+
 function formatV4(n) {
   return [24n, 16n, 8n, 0n].map((s) => ((n >> s) & 255n).toString()).join('.');
 }

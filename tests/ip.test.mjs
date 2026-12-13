@@ -47,3 +47,19 @@ test('allowlist parsing', () => {
   assert.deepEqual(parseAllowlist(''), []);
   assert.throws(() => parseAllowlist('203.0.113.10, nonsense'), /Invalid ALLOWLIST entry: nonsense/);
 });
+
+test('overlap and index lookups', async () => {
+  const { overlaps, buildIndex } = await import('../src/ip.mjs');
+  assert.ok(overlaps(parseCidr('2001:db8:1::/64'), parseCidr('2001:db8:1::1')));
+  assert.ok(overlaps(parseCidr('2001:db8:1::1'), parseCidr('2001:db8:1::/64')));
+  assert.ok(!overlaps(parseCidr('2001:db8:1::/64'), parseCidr('2001:db8:2::1')));
+  assert.ok(!overlaps(parseCidr('10.0.0.0/8'), parseCidr('2001:db8::1')));
+  const index = buildIndex([parseCidr('192.0.2.7'), parseCidr('198.51.100.0/24'), parseCidr('2001:db8:1::/64'), null]);
+  assert.equal(index.size, 3);
+  assert.ok(index.covers(parseCidr('192.0.2.7')));
+  assert.ok(!index.covers(parseCidr('192.0.2.8')));
+  assert.ok(index.covers(parseCidr('198.51.100.99')));
+  assert.ok(index.covers(parseCidr('2001:db8:1::abcd')));
+  assert.ok(index.covers(parseCidr('2001:db8:1::/80')));
+  assert.ok(!index.covers(parseCidr('2001:db8:1::/48')), 'a wider network is not covered by a narrower entry');
+});

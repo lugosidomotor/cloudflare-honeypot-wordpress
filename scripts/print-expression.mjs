@@ -1,6 +1,7 @@
 #!/usr/bin/env node
-/** Prints the trap rule expression generated from config/trap-paths.json (paste it into the dashboard if you prefer). */
-import { buildTrapExpression } from '../src/trap.mjs';
+/** Prints the two trap rule expressions generated from config/trap-paths.json. */
+import { buildTrapExpressions } from '../src/trap.mjs';
 import { loadSpec } from './setup.mjs';
 
-console.log(buildTrapExpression(loadSpec()));
+const { ban, block } = buildTrapExpressions(loadSpec());
+console.log(`honeypot_trap_ban:\n${ban}\n\nhoneypot_trap_block:\n${block}`);
