@@ -4,22 +4,114 @@
     "ban": {
       "why": "Unambiguous probes for secrets or known exploits: blocked at the edge and the source IP is banned.",
       "patterns": [
-        { "type": "contains", "value": "/.env", "lower": true, "why": ".env files in any folder (/.env, /.env.local, /backup/.env …)" },
-        { "type": "contains", "value": "/.git", "lower": true, "why": "Git metadata (/.git/config, /.git/HEAD, /.gitignore)" },
-        { "type": "contains", "value": "/.svn/", "lower": true, "why": "Subversion metadata" },
-        { "type": "contains", "value": "/.hg/", "lower": true, "why": "Mercurial metadata" },
-        { "type": "contains", "value": "/.aws/", "lower": true, "why": "AWS credentials" },
-        { "type": "contains", "value": "/.ssh/", "lower": true, "why": "SSH keys" },
-        { "type": "prefix", "value": "/wp-config.php", "lower": true, "why": "wp-config.php itself and editor / backup copies (~, .bak, .old, .save, .swp)" },
-        { "type": "contains", "value": "phpinfo.php", "lower": true, "why": "phpinfo() pages (also .bak copies)" },
-        { "type": "contains", "value": "eval-stdin.php", "why": "PHPUnit remote code execution (CVE-2017-9841)" },
-        { "type": "contains", "value": "alfacgiapi", "lower": true, "why": "ALFA web shell" },
-        { "type": "contains", "value": "/alfa_data/", "lower": true, "why": "ALFA web shell" },
-        { "type": "wildcard", "value": "*.sql", "why": "database dump" },
-        { "type": "wildcard", "value": "*.sql.gz", "why": "database dump" },
-        { "type": "wildcard", "value": "*.sql.zip", "why": "database dump" },
-        { "type": "wildcard", "value": "*.sql.bz2", "why": "database dump" },
-        { "type": "wildcard", "value": "*.sqlite", "why": "database file" }
+        {
+          "type": "contains",
+          "value": "/.env",
+          "lower": true,
+          "why": ".env files in any folder (/.env, /.env.local, /backup/.env …)"
+        },
+        {
+          "type": "contains",
+          "value": "/.git/",
+          "lower": true,
+          "why": "Git repository metadata (/.git/config, /.git/HEAD)"
+        },
+        {
+          "type": "suffix",
+          "value": "/.git",
+          "lower": true,
+          "why": "Git repository folder itself"
+        },
+        {
+          "type": "contains",
+          "value": "/.gitconfig",
+          "lower": true,
+          "why": "Git configuration with credentials"
+        },
+        {
+          "type": "contains",
+          "value": "/.git-credentials",
+          "lower": true,
+          "why": "Git credentials"
+        },
+        {
+          "type": "contains",
+          "value": "/.svn/",
+          "lower": true,
+          "why": "Subversion metadata"
+        },
+        {
+          "type": "contains",
+          "value": "/.hg/",
+          "lower": true,
+          "why": "Mercurial metadata"
+        },
+        {
+          "type": "contains",
+          "value": "/.aws/",
+          "lower": true,
+          "why": "AWS credentials"
+        },
+        {
+          "type": "contains",
+          "value": "/.ssh/",
+          "lower": true,
+          "why": "SSH keys"
+        },
+        {
+          "type": "prefix",
+          "value": "/wp-config.php",
+          "lower": true,
+          "why": "wp-config.php itself and editor / backup copies (~, .bak, .old, .save, .swp)"
+        },
+        {
+          "type": "contains",
+          "value": "phpinfo.php",
+          "lower": true,
+          "why": "phpinfo() pages (also .bak copies)"
+        },
+        {
+          "type": "contains",
+          "value": "eval-stdin.php",
+          "why": "PHPUnit remote code execution (CVE-2017-9841)"
+        },
+        {
+          "type": "contains",
+          "value": "alfacgiapi",
+          "lower": true,
+          "why": "ALFA web shell"
+        },
+        {
+          "type": "contains",
+          "value": "/alfa_data/",
+          "lower": true,
+          "why": "ALFA web shell"
+        },
+        {
+          "type": "wildcard",
+          "value": "*.sql",
+          "why": "database dump"
+        },
+        {
+          "type": "wildcard",
+          "value": "*.sql.gz",
+          "why": "database dump"
+        },
+        {
+          "type": "wildcard",
+          "value": "*.sql.zip",
+          "why": "database dump"
+        },
+        {
+          "type": "wildcard",
+          "value": "*.sql.bz2",
+          "why": "database dump"
+        },
+        {
+          "type": "wildcard",
+          "value": "*.sqlite",
+          "why": "database file"
+        }
       ]
     },
     "block": {
@@ -27,13 +119,31 @@
       "dotfiles": {
         "enabled": true,
         "why": "Any other path segment starting with a dot (.DS_Store, .htaccess, .vscode, .idea …). Under the excepted prefixes only further dot segments are trapped (/.well-known/.env).",
-        "exceptPrefixes": ["/.well-known/"]
+        "exceptPrefixes": [
+          "/.well-known/"
+        ]
       },
       "patterns": [
-        { "type": "wildcard", "value": "/info.php*", "why": "phpinfo() page at the site root" },
-        { "type": "prefix", "value": "/cgi-bin/", "why": "CGI exploits; WordPress has no cgi-bin" },
-        { "type": "prefix", "value": "/wp-admin/install.php", "why": "Installer. Not banned: WordPress redirects real visitors here when it briefly thinks it is not installed (database trouble)." },
-        { "type": "prefix", "value": "/wp-admin/setup-config.php", "why": "Installer of an unconfigured WordPress; not banned for the same reason" }
+        {
+          "type": "wildcard",
+          "value": "/info.php*",
+          "why": "phpinfo() page at the site root"
+        },
+        {
+          "type": "prefix",
+          "value": "/cgi-bin/",
+          "why": "CGI exploits; WordPress has no cgi-bin"
+        },
+        {
+          "type": "prefix",
+          "value": "/wp-admin/install.php",
+          "why": "Installer. Not banned: WordPress redirects real visitors here when it briefly thinks it is not installed (database trouble)."
+        },
+        {
+          "type": "prefix",
+          "value": "/wp-admin/setup-config.php",
+          "why": "Installer of an unconfigured WordPress; not banned for the same reason"
+        }
       ]
     }
   }

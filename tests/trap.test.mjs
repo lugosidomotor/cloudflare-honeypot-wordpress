@@ -8,7 +8,7 @@ const spec = loadSpec();
 // Unambiguous probes (most seen in production logs): edge 404 and ban.
 const BAN = [
   '/.env', '/.env.save', '/.env.local', '/.env.production', '/.env.backup1', '/mailjet/.env', '/backup/.env', '/backups/.env',
-  '/.well-known/.env', '/.git/config', '/.git/HEAD', '/.git/.env', '/.gitignore', '/.svn/entries', '/.hg/hgrc', '/.aws/credentials', '/.ssh/id_rsa',
+  '/.well-known/.env', '/.git/config', '/.git/HEAD', '/.git/.env', '/.git', '/repo/.git', '/.gitconfig', '/.git-credentials', '/.svn/entries', '/.hg/hgrc', '/.aws/credentials', '/.ssh/id_rsa',
   '/wp-config.php', '/wp-config.php~', '/wp-config.php.bak', '/WP-CONFIG.PHP.OLD', '/wp-config.php.swp',
   '/phpinfo.php', '/webmail/phpinfo.php', '/qa/PHPINFO.php', '/phpinfo.php.bak',
   '/vendor/phpunit/phpunit/src/Util/PHP/eval-stdin.php', '/ALFA_DATA/alfacgiapi/perl.alfa', '/wp-includes/alfacgiapi/x',
@@ -17,7 +17,7 @@ const BAN = [
 
 // Suspicious, legitimate in rare cases: edge 404, never banned.
 const BLOCK = [
-  '/.DS_Store', '/.htpasswd', '/.htaccess', '/.vscode/sftp.json', '/.idea/workspace.xml', '/wp-content/plugins/some-plugin/.cache/x',
+  '/.DS_Store', '/.htpasswd', '/.htaccess', '/.gitignore', '/.github/workflows/deploy.yml', '/.gitlab-ci.yml', '/.vscode/sftp.json', '/.idea/workspace.xml', '/wp-content/plugins/some-plugin/.cache/x',
   '/.well-known/acme-challenge/.hidden', '/info.php', '/INFO.PHP', '/cgi-bin/luci', '/wp-admin/install.php', '/wp-admin/install.php?step=1', '/wp-admin/setup-config.php',
 ];
 

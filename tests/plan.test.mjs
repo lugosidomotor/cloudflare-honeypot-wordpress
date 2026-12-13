@@ -32,11 +32,12 @@ test('nothing to do', () => {
 test('new offenders are appended once per source, with TTL and context', () => {
   const plan = computePlan({ ...base, items: [], events: [ev('176.65.132.131', '/.env.local', 2), ev('176.65.132.131', '/.env', 5), ev('45.138.12.215')] });
   assert.equal(plan.op, 'append');
-  assert.deepEqual(plan.add.map((i) => i.ip), ['176.65.132.131', '45.138.12.215']);
-  const first = parseComment(plan.add[0].comment);
+  assert.deepEqual(plan.add.map((i) => i.ip), ['45.138.12.215', '176.65.132.131'], 'most recently active first');
+  const scanner = plan.add.find((i) => i.ip === '176.65.132.131');
+  const first = parseComment(scanner.comment);
   assert.equal(first.until, NOW + 72 * HOUR);
   assert.equal(first.first, NOW - 5 * MIN);
-  assert.match(plan.add[0].comment, /hits=2 cc=NL asn=197170 path=\/\.env$/);
+  assert.match(scanner.comment, /hits=2 cc=NL asn=197170 path=\/\.env$/);
 });
 
 test('IPv6 sources collapse into one /64 entry', () => {
@@ -93,19 +94,55 @@ test('never a full replace: additions first, removals on removal turns', () => {
   assert.equal(turn.pendingAdditions, 1);
 });
 
-test('capacity: the managed entries expiring first are evicted before new ones are added', () => {
-  const items = [managed('soon', '192.0.2.1', HOUR), managed('later', '192.0.2.2', 50 * HOUR), { id: 'manual', ip: '192.0.2.3' }];
-  const plan = computePlan({ ...base, maxItems: 3, items, events: [ev('176.65.132.131')] });
+test('capacity: a full list is never drained — at most 10% is evicted per run', () => {
+  const items = Array.from({ length: 2000 }, (_, i) => managed(`m${i}`, `10.0.${(i >> 8) & 255}.${i & 255}`, HOUR + i * 1000));
+  const events = Array.from({ length: 5000 }, (_, i) => ev(`198.18.${(i >> 8) & 255}.${i & 255}`));
+  const plan = computePlan({ ...base, maxItems: 2000, items, events });
+  assert.equal(plan.op, 'delete');
+  assert.equal(plan.removeIds.length, 200, '10% of 2000');
+  assert.deepEqual(plan.removeIds.slice(0, 3), ['m0', 'm1', 'm2'], 'the entries expiring first');
+  assert.equal(plan.stats.saturated, true);
+  assert.equal(plan.pendingAdditions, 5000);
+});
+
+test('capacity: manual entries are never evicted; nothing fits → nothing is added', () => {
+  const items = [managed('soon', '192.0.2.1', HOUR), { id: 'manual', ip: '192.0.2.3' }];
+  const plan = computePlan({ ...base, maxItems: 2, items, events: [ev('176.65.132.131')] });
   assert.equal(plan.op, 'delete');
   assert.deepEqual(plan.removeIds, ['soon']);
-  assert.equal(plan.stats.evicted, 1);
+  const onlyManual = computePlan({ ...base, maxItems: 2, items: [{ id: 'm1', ip: '192.0.2.1' }, { id: 'm2', ip: '192.0.2.2' }], events: [ev('176.65.132.131')] });
+  assert.equal(onlyManual.op, 'none');
+  assert.equal(onlyManual.stats.saturated, true);
+});
+
+test('capacity: the most recently active offenders get the remaining room', () => {
+  const items = Array.from({ length: 8 }, (_, i) => managed(`m${i}`, `10.0.0.${i}`, 10 * HOUR));
+  const events = [ev('198.18.0.1', '/.env', 9), ev('198.18.0.2', '/.env', 1), ev('198.18.0.3', '/.env', 5)];
+  const plan = computePlan({ ...base, maxItems: 10, items, events });
+  assert.equal(plan.op, 'append');
+  assert.deepEqual(plan.add.map((i) => i.ip), ['198.18.0.2', '198.18.0.3']);
   assert.equal(plan.pendingAdditions, 1);
 });
 
-test('capacity: never exceeds the limit even when only manual entries remain', () => {
-  const plan = computePlan({ ...base, maxItems: 2, items: [{ id: 'm1', ip: '192.0.2.1' }, { id: 'm2', ip: '192.0.2.2' }], events: [ev('176.65.132.131')] });
-  assert.equal(plan.op, 'none');
-  assert.equal(plan.pendingAdditions, 1);
+test('the permanent list counts as banned: its sources are never added to the ban list', () => {
+  const plan = computePlan({ ...base, permanent: parseAllowlist('203.0.113.0/24, 2001:db8:9::/48'), items: [], events: [ev('203.0.113.50'), ev('2001:db8:9:1::5'), ev('198.51.100.1')] });
+  assert.deepEqual(plan.add.map((i) => i.ip), ['198.51.100.1']);
+  assert.equal(plan.stats.skippedListed, 2);
+});
+
+test('ban length per country', () => {
+  const events = [{ ...ev('198.51.100.1'), clientCountryName: 'HU' }, { ...ev('198.51.100.2'), clientCountryName: 'de' }, { ...ev('198.51.100.3'), clientCountryName: 'NL' }];
+  const plan = computePlan({ ...base, countryTtl: new Map([['HU', 24], ['DE', 168]]), items: [], events });
+  const until = Object.fromEntries(plan.add.map((i) => [i.ip, (parseComment(i.comment).until - NOW) / HOUR]));
+  assert.deepEqual(until, { '198.51.100.1': 24, '198.51.100.2': 168, '198.51.100.3': 72 });
+});
+
+test('events are collapsed per source before parsing', () => {
+  const events = Array.from({ length: 500 }, (_, i) => ev(`198.18.0.${i % 5}`, '/.env', i % 9));
+  const plan = computePlan({ ...base, items: [], events });
+  assert.equal(plan.stats.sources, 5);
+  assert.equal(plan.add.length, 5);
+  assert.match(plan.add.find((i) => i.ip === '198.18.0.0').comment, /hits=100 /);
 });
 
 test('performance: planning time grows linearly (10× more bans and events → far less than 100× the time)', () => {
