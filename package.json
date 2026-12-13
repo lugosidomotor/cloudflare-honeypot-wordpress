@@ -1,0 +1,18 @@
+{
+  "name": "cloudflare-honeypot-wordpress",
+  "version": "1.0.0",
+  "description": "Cloudflare honeypot for WordPress / WooCommerce: an edge trap for clearly malicious probes and an automatic, expiring IP ban list kept in sync by a cron Worker. Works on the Pro plan.",
+  "type": "module",
+  "private": true,
+  "license": "MIT",
+  "author": "Dömötör Lugosi (https://lugosidomotor.hu)",
+  "engines": {
+    "node": ">=22"
+  },
+  "scripts": {
+    "test": "node --test \"tests/*.test.mjs\"",
+    "setup": "node scripts/setup.mjs",
+    "teardown": "node scripts/teardown.mjs",
+    "expression": "node scripts/print-expression.mjs"
+  }
+}

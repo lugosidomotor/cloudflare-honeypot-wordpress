@@ -1,0 +1,20 @@
+{
+  "description": "Request paths that no legitimate visitor or crawler asks for on a WordPress / WooCommerce site. Only the URL path is matched (no query string). Keep every entry unambiguous: a broad substring such as 'shell', 'admin' or 'backup' also matches real product and page URLs.",
+  "dotfiles": {
+    "enabled": true,
+    "why": "Any path segment starting with a dot: .env, .git, .svn, .hg, .aws, .ssh, .vscode, .idea, .DS_Store, .htaccess, .htpasswd …",
+    "exceptPrefixes": ["/.well-known/"]
+  },
+  "patterns": [
+    { "type": "prefix", "value": "/wp-config.php", "lower": true, "why": "wp-config.php itself and editor / backup copies (~, .bak, .old, .save, .swp, .txt)" },
+    { "type": "contains", "value": "phpinfo", "lower": true, "why": "phpinfo() pages in any folder" },
+    { "type": "wildcard", "value": "/info.php*", "why": "phpinfo() page at the site root" },
+    { "type": "contains", "value": "eval-stdin.php", "why": "PHPUnit remote code execution (CVE-2017-9841)" },
+    { "type": "prefix", "value": "/cgi-bin/", "why": "CGI exploits; WordPress has no cgi-bin" },
+    { "type": "contains", "value": "alfacgiapi", "lower": true, "why": "ALFA web shell" },
+    { "type": "contains", "value": ".sql", "lower": true, "why": "database dumps (.sql, .sql.gz, .sql.zip, .sqlite)" },
+    { "type": "prefix", "value": "/wp-admin/setup-config.php", "why": "installer of an unconfigured WordPress" },
+    { "type": "prefix", "value": "/wp-admin/install.php", "why": "installer of an unconfigured WordPress" }
+  ],
+  "excludeVerifiedBots": true
+}

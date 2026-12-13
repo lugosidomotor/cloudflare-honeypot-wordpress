@@ -1,0 +1,23 @@
+/**
+ * honeypot-sync: a cron-only Worker (no routes, no workers.dev URL). Every minute it adds the sources
+ * of new trap hits to the ban list and removes expired entries. Logs one JSON line per run.
+ */
+import { runSync } from '../src/sync.mjs';
+
+export default {
+  async scheduled(controller, env, ctx) {
+    ctx.waitUntil(
+      runSync(env, { now: controller.scheduledTime }).then(
+        (report) => console.log(JSON.stringify({ honeypot: 'ok', ...report })),
+        (error) => {
+          console.error(JSON.stringify({ honeypot: 'error', message: String(error?.message || error) }));
+          throw error;
+        },
+      ),
+    );
+  },
+
+  async fetch() {
+    return new Response('Not Found', { status: 404 });
+  },
+};

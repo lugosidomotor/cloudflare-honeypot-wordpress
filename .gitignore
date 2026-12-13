@@ -1,0 +1,7 @@
+node_modules/
+.wrangler/
+worker/wrangler.toml
+.dev.vars
+*.log
+.DS_Store
+dist/
