@@ -3,7 +3,7 @@ import { readFileSync } from 'node:fs';
 import { test } from 'node:test';
 import { createClient } from '../src/cloudflare.mjs';
 import { buildTrapExpressions } from '../src/trap.mjs';
-import { LEGACY_REFS, REFS, desiredRules, loadSpec, setup } from '../scripts/setup.mjs';
+import { LEGACY_REFS, REFS, desiredRules, loadSpec, preflight, setup } from '../scripts/setup.mjs';
 import { teardown } from '../scripts/teardown.mjs';
 import { mockCloudflare } from './mock-cloudflare.mjs';
 
@@ -23,8 +23,8 @@ const ORDER = [REFS.trapBan, REFS.trapBlock, REFS.banBlock, REFS.banChallenge];
 test('rule definitions: order, allowlist exclusion, trial / block mode, home country', () => {
   const trial = desiredRules({ banList: 'honeypot_ban', allowList: 'honeypot_allow', mode: 'challenge', homeCountry: 'HU', expressions });
   assert.deepEqual(trial.map((r) => [r.ref, r.action]), [[REFS.trapBan, 'block'], [REFS.trapBlock, 'block'], [REFS.banBlock, 'managed_challenge'], [REFS.banChallenge, 'managed_challenge']]);
-  assert.equal(trial[2].expression, '(ip.src in $honeypot_ban and not ip.src in $honeypot_allow and not cf.client.bot and ip.geoip.country ne "HU")');
-  assert.equal(trial[3].expression, '(ip.src in $honeypot_ban and not ip.src in $honeypot_allow and not cf.client.bot and ip.geoip.country eq "HU")');
+  assert.equal(trial[2].expression, '((ip.src in $honeypot_ban or ip.src in $honeypot_permanent) and not ip.src in $honeypot_allow and not cf.client.bot and ip.geoip.country ne "HU")');
+  assert.equal(trial[3].expression, '((ip.src in $honeypot_ban or ip.src in $honeypot_permanent) and not ip.src in $honeypot_allow and not cf.client.bot and ip.geoip.country eq "HU")');
   assert.equal(trial[0].expression, expressions.ban);
   assert.equal(trial[1].expression, expressions.block);
   assert.deepEqual(trial[0].action_parameters.response, { status_code: 404, content_type: 'text/plain', content: 'Not Found' });
@@ -38,10 +38,11 @@ test('rule definitions: order, allowlist exclusion, trial / block mode, home cou
   assert.throws(() => desiredRules({ banList: 'x', allowList: 'y', mode: 'log', expressions }), /Invalid mode/);
 });
 
-test('fresh zone: creates both lists, seeds the allowlist, creates the entrypoint', async () => {
+test('fresh zone: creates the three lists, seeds the allowlist, creates the entrypoint', async () => {
   const cf = noLists();
   const result = await run(cf, { homeCountry: 'HU', allow: ['203.0.113.10', '198.51.100.7/24'] });
-  assert.deepEqual(cf.state.lists.map((l) => l.name), ['honeypot_ban', 'honeypot_allow']);
+  assert.deepEqual(cf.state.lists.map((l) => l.name), ['honeypot_ban', 'honeypot_permanent', 'honeypot_allow']);
+  assert.ok(result.permanentListId);
   assert.deepEqual(cf.state.items[result.allowListId].map((i) => i.ip), ['203.0.113.10', '198.51.100.0/24']);
   assert.deepEqual(refs(cf), ORDER);
   assert.equal(result.trapRuleId, cf.state.ruleset.rules[0].id);
@@ -57,7 +58,7 @@ test('default placement: after the existing rules (allow / skip rules keep worki
   const second = await run(cf, { homeCountry: 'HU', mode: 'block', allow: ['203.0.113.10'] });
   assert.deepEqual(second.changes.filter((c) => c.startsWith('updated')), ORDER.map((r) => `updated ${r}`));
   assert.deepEqual(cf.state.ruleset.rules.map((r) => r.id), ids, 'same rules, no duplicates');
-  assert.equal(cf.state.lists.length, 2, 'lists reused');
+  assert.equal(cf.state.lists.length, 3, 'lists reused');
   const third = await run(cf, { homeCountry: 'HU', mode: 'block', allow: ['203.0.113.10'] });
   assert.ok(!third.changes.some((c) => c.startsWith('allowlisted')), 'allowlist seeding is idempotent');
 });
@@ -103,13 +104,40 @@ test('v1 installation is migrated: the old trap rule keeps its ID (TRAP_RULE_ID 
   assert.equal(cf.state.ruleset.rules.length, 5, 'no duplicate trap rule');
 });
 
-test('teardown removes only the honeypot rules, and both lists on request', async () => {
+test('teardown removes only the honeypot rules; the permanent list only with an explicit flag', async () => {
   const cf = mockCloudflare({ lists: [], rules: existingRules() });
   await run(cf, { homeCountry: 'HU' });
   const removed = await teardown({ client: client(cf), accountId: 'acc', zoneId: 'zone', deleteLists: true });
   assert.deepEqual(removed, [...ORDER, 'list honeypot_ban', 'list honeypot_allow']);
   assert.deepEqual(refs(cf), [A, B]);
+  assert.deepEqual(cf.state.lists.map((l) => l.name), ['honeypot_permanent'], 'hand-made permanent bans are kept');
+  const more = await teardown({ client: client(cf), accountId: 'acc', zoneId: 'zone', deleteLists: true, deletePermanent: true });
+  assert.deepEqual(more, ['list honeypot_permanent']);
   assert.equal(cf.state.lists.length, 0);
+});
+
+test('preflight: Free plan, list quota, rule quota and wrong list kinds stop the setup before any change', async () => {
+  const freeZone = mockCloudflare({ lists: [], plan: 'free' });
+  await assert.rejects(run(freeZone), /Preflight failed, nothing was changed:[\s\S]*free plan/);
+  assert.deepEqual(freeZone.state.calls.filter((c) => c.method !== 'GET').map((c) => c.path), [], 'no write at all');
+
+  const fullAccount = mockCloudflare({ lists: Array.from({ length: 9 }, (_, i) => ({ id: `l${i}`, name: `other_${i}`, kind: 'ip' })) });
+  await assert.rejects(run(fullAccount), /Needs 3 new list\(s\), but the account already has 9 of 10/);
+
+  const manyRules = mockCloudflare({ lists: [], rules: Array.from({ length: 18 }, (_, i) => ({ id: `${i}`.padStart(32, 'e'), ref: `r${i}`, action: 'block', expression: '(x)' })) });
+  await assert.rejects(run(manyRules, { homeCountry: 'HU' }), /Needs 4 custom rules, but the zone already has 18 of 20/);
+
+  const wrongKind = mockCloudflare({ lists: [{ id: 'x', name: 'honeypot_allow', kind: 'hostname' }] });
+  await assert.rejects(run(wrongKind), /List honeypot_allow exists but is of kind "hostname"/);
+});
+
+test('preflight: an unreadable zone plan is a warning, not a stop (Pro limits assumed)', async () => {
+  const cf = mockCloudflare({ lists: [], rules: existingRules(), plan: null });
+  const check = await preflight({ client: client(cf), accountId: 'acc', zoneId: 'zone', listNames: ['honeypot_ban', 'honeypot_permanent', 'honeypot_allow'], ruleCount: 4 });
+  assert.deepEqual([check.plan, check.problems, check.existingRules, check.existingLists], ['unknown', [], 2, 0]);
+  assert.match(check.warnings[0], /Zone plan not readable/);
+  const result = await run(cf, { homeCountry: 'HU' });
+  assert.equal(result.warnings.length, 1);
 });
 
 test('README shows exactly the generated trap expressions', () => {

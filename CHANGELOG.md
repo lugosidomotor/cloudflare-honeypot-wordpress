@@ -1,5 +1,31 @@
 # Changelog
 
+## 1.2.0
+
+Second review round.
+
+**Safety**
+- **Permanent list.** A new `honeypot_permanent` list holds hand-made permanent bans; it is read by the Worker and never written. Cloudflare's "add items" call replaces an existing entry and its comment, so manual bans no longer share a list with automatic ones.
+- **A full list is never drained.** At most 10% is evicted per run, the most recently active offenders get the room, and an alert is sent.
+- **Required list IDs.** `ALLOW_LIST_ID` and `PERMANENT_LIST_ID` are now required.
+- **Read-only dry run.** It writes nothing to Cloudflare: no list writes, no status writes, no alerts.
+- **Precise Git patterns.** `/.git/`, a path ending in `/.git`, `/.gitconfig` and `/.git-credentials` are banned; `.github/` and `.gitignore` are blocked only.
+
+**Reliability**
+- **Operation tracking.** A list operation still running is recorded in the status, and the next run checks it before writing anything. A failed or missing operation ID is reported as an error.
+- **Honest health status.** A failed status write fails the run. Alert flags are set only after delivery, so failed deliveries are retried. Writes deferred N runs in a row count as a failure.
+- **New alerts:** sustained event truncation, and a full ban list.
+- **Event pagination continues past a full second** instead of stopping.
+- **Dead-man's switch.** An optional `HEARTBEAT_URL` is pinged after every successful run.
+- **Setup preflight.** Plan, list quota and kinds, rule quota and permissions are checked before any change; `--check` runs only the preflight.
+
+**Performance and configuration**
+- **Faster planning.** Events are collapsed per source before parsing. Defaults for Workers Free: `MAX_ITEMS=1000`, `EVENT_PAGES=1`.
+- **Per-country ban length** (`TTL_HOURS_BY_COUNTRY`).
+- **Pro or higher** is now documented as a requirement.
+
+**Upgrading:** run `scripts/setup.mjs` again, then add `PERMANENT_LIST_ID` (and `ALLOW_LIST_ID`, if missing) to `wrangler.toml`.
+
 ## 1.1.0
 
 Review fixes.

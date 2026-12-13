@@ -1,7 +1,7 @@
 {
   "name": "cloudflare-honeypot-wordpress",
-  "version": "1.1.0",
-  "description": "Cloudflare honeypot for WordPress / WooCommerce: an edge trap for clearly malicious probes and an automatic, expiring IP ban list kept in sync by a cron Worker. Works on the Pro plan.",
+  "version": "1.2.0",
+  "description": "Cloudflare honeypot for WordPress / WooCommerce: an edge trap for clearly malicious probes and an automatic, expiring IP ban list kept in sync by a cron Worker. Built for the Cloudflare Pro plan.",
   "type": "module",
   "private": true,
   "license": "MIT",

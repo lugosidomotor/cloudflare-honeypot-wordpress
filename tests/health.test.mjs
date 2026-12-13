@@ -3,35 +3,58 @@ import { test } from 'node:test';
 import { nextStatus, parseStatus, withStatus } from '../src/health.mjs';
 
 const NOW = Date.parse('2026-12-13T12:00:00Z');
+const clean = { lastOk: NOW - 60e3, failures: 0, alerted: false, op: null, defer: 0, trunc: 0, ta: false, full: false };
+const run = (prev, extra = {}) => nextStatus(prev, { ok: true, now: NOW, alertAfter: 3, ...extra });
 
 test('status round trip inside the list description', () => {
-  const d = withStatus('Sources that hit the honeypot trap.', { lastOk: NOW, failures: 2, alerted: true });
-  assert.equal(d, 'Sources that hit the honeypot trap. [honeypot-sync ok=2026-12-13T12:00:00.000Z failures=2 alerted=1]');
-  assert.deepEqual(parseStatus(d), { lastOk: NOW, failures: 2, alerted: true });
-  assert.equal(withStatus(d, { lastOk: NOW, failures: 0, alerted: false }), 'Sources that hit the honeypot trap. [honeypot-sync ok=2026-12-13T12:00:00.000Z failures=0 alerted=0]');
-  assert.deepEqual(parseStatus('no tag'), { lastOk: null, failures: 0, alerted: false });
-  assert.ok(withStatus('x'.repeat(600), { lastOk: null, failures: 1, alerted: false }).length <= 500);
+  const s = { lastOk: NOW, failures: 2, alerted: true, op: 'op-123', defer: 1, trunc: 4, ta: true, full: true };
+  const d = withStatus('Sources that hit the honeypot trap.', s);
+  assert.equal(d, 'Sources that hit the honeypot trap. [honeypot-sync ok=2026-12-13T12:00:00.000Z failures=2 alerted=1 op=op-123 defer=1 trunc=4 ta=1 full=1]');
+  assert.deepEqual(parseStatus(d), s);
+  assert.equal(withStatus(d, clean).match(/\[.*\]/g).length, 1, 'the tag is replaced, not appended');
+  assert.deepEqual(parseStatus('no tag'), { lastOk: null, failures: 0, alerted: false, op: null, defer: 0, trunc: 0, ta: false, full: false });
+  assert.ok(withStatus('x'.repeat(600), s).length <= 500);
 });
 
-test('successful runs write a heartbeat at most every 10 minutes', () => {
-  const fresh = { lastOk: NOW - 5 * 60e3, failures: 0, alerted: false };
-  assert.equal(nextStatus(fresh, { ok: true, now: NOW, alertAfter: 5 }).write, false);
-  assert.equal(nextStatus({ ...fresh, lastOk: NOW - 11 * 60e3 }, { ok: true, now: NOW, alertAfter: 5 }).write, true);
-  assert.equal(nextStatus({ lastOk: null, failures: 0, alerted: false }, { ok: true, now: NOW, alertAfter: 5 }).write, true);
+test('routine successful runs write only a heartbeat every 10 minutes', () => {
+  assert.equal(run(clean).commit().write, false);
+  assert.equal(run({ ...clean, lastOk: NOW - 11 * 60e3 }).commit().write, true);
+  assert.equal(run({ ...clean, lastOk: null }).commit().write, true);
+  assert.equal(run(clean, { op: 'op-9' }).commit().write, true, 'a pending operation is recorded at once');
 });
 
-test('failures count up, alert once at the threshold, recover once', () => {
-  let s = { lastOk: NOW - 3600e3, failures: 0, alerted: false };
+test('failures: alert once at the threshold, only marked when delivered, recover once', () => {
+  let s = clean;
   const notes = [];
-  for (let i = 0; i < 6; i++) {
+  for (let i = 0; i < 5; i++) {
     const r = nextStatus(s, { ok: false, now: NOW + i, alertAfter: 3 });
-    assert.equal(r.write, true);
-    notes.push(r.notify);
-    s = r.status;
+    notes.push(r.notify.join());
+    const delivered = i === 2 ? new Set() : new Set(r.notify); // the first attempt (3rd failure) is not delivered
+    s = r.commit(delivered).status;
   }
-  assert.deepEqual(notes, [null, null, 'failing', null, null, null]);
-  assert.equal(s.failures, 6);
-  assert.equal(s.lastOk, NOW - 3600e3, 'last success is kept');
-  const back = nextStatus(s, { ok: true, now: NOW + 10, alertAfter: 3 });
-  assert.deepEqual([back.notify, back.write, back.status.failures, back.status.alerted], ['recovered', true, 0, false]);
+  assert.deepEqual(notes, ['', '', 'failing', 'failing', ''], 'retried after a failed delivery, then silent');
+  assert.equal(s.failures, 5);
+  assert.equal(s.lastOk, clean.lastOk, 'last success is kept');
+  const back = run(s);
+  assert.deepEqual(back.notify, ['recovered']);
+  assert.deepEqual([back.commit().status.failures, back.commit().status.alerted], [0, false]);
+});
+
+test('deferred runs, truncation and saturation are tracked', () => {
+  let s = clean;
+  for (let i = 0; i < 3; i++) {
+    const r = run(s, { deferred: true, truncated: true });
+    if (i === 2) {
+      assert.deepEqual(r.notify, ['truncated']);
+    }
+    s = r.commit(new Set(r.notify)).status;
+  }
+  assert.deepEqual([s.defer, s.trunc, s.ta], [3, 3, true]);
+  const calm = run(s);
+  assert.deepEqual([calm.commit().status.defer, calm.commit().status.trunc, calm.commit().status.ta], [0, 0, false]);
+
+  const full = run(clean, { saturated: true });
+  assert.deepEqual(full.notify, ['saturated']);
+  const stillFull = run(full.commit(new Set(['saturated'])).status, { saturated: true });
+  assert.deepEqual(stillFull.notify, [], 'alerted once per saturation period');
 });

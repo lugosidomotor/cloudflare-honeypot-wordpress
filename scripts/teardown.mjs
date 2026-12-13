@@ -4,14 +4,17 @@
  * disable the "Honeypot ban" rules in the dashboard, or empty the ban list. Remove the Worker itself with
  * `npx wrangler delete` in the worker folder (do that first, so it cannot write to a list being deleted).
  *
- *   CF_API_TOKEN=… CF_ACCOUNT_ID=… CF_ZONE_ID=… node scripts/teardown.mjs [--delete-lists]
- *     [--list=honeypot_ban] [--allow-list=honeypot_allow]
+ *   CF_API_TOKEN=… CF_ACCOUNT_ID=… CF_ZONE_ID=… node scripts/teardown.mjs [--delete-lists] [--delete-permanent]
+ *     [--list=honeypot_ban] [--allow-list=honeypot_allow] [--permanent-list=honeypot_permanent]
+ *
+ * --delete-lists removes the ban and allow lists; the permanent list (your hand-made bans) is only removed
+ * with --delete-permanent as well.
  */
 import { pathToFileURL } from 'node:url';
 import { createClient } from '../src/cloudflare.mjs';
 import { LEGACY_REFS, REFS } from './setup.mjs';
 
-export async function teardown({ client, accountId, zoneId, banList = 'honeypot_ban', allowList = 'honeypot_allow', deleteLists = false }) {
+export async function teardown({ client, accountId, zoneId, banList = 'honeypot_ban', allowList = 'honeypot_allow', permanentList = 'honeypot_permanent', deleteLists = false, deletePermanent = false }) {
   const removed = [];
   let ruleset = null;
   try {
@@ -29,7 +32,7 @@ export async function teardown({ client, accountId, zoneId, banList = 'honeypot_
     }
   }
   if (deleteLists) {
-    for (const name of [banList, allowList]) {
+    for (const name of deletePermanent ? [banList, allowList, permanentList] : [banList, allowList]) {
       const list = await client.findList(accountId, name);
       if (list) {
         await client.call('DELETE', `/accounts/${accountId}/rules/lists/${list.id}`);
@@ -49,7 +52,9 @@ if (import.meta.url === pathToFileURL(process.argv[1] || '').href) {
     zoneId: process.env.CF_ZONE_ID,
     banList: value('list', 'honeypot_ban'),
     allowList: value('allow-list', 'honeypot_allow'),
+    permanentList: value('permanent-list', 'honeypot_permanent'),
     deleteLists: argv.includes('--delete-lists'),
+    deletePermanent: argv.includes('--delete-permanent'),
   })
     .then((removed) => console.log(removed.length ? `Removed: ${removed.join(', ')}` : 'Nothing to remove.'))
     .catch((error) => {

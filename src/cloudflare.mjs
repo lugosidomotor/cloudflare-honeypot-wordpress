@@ -121,20 +121,33 @@ export function createClient({ token, fetch: doFetch = globalThis.fetch, base = 
     },
 
     /**
-     * Polls an asynchronous list operation: 'completed', 'failed' (with error) or 'pending' (still running).
+     * One status check of an asynchronous list operation: 'completed', 'failed' (with error), 'pending'
+     * (pending / running) or 'unknown' (the operation record no longer exists).
+     */
+    async getOperation(accountId, operationId) {
+      try {
+        const res = await call('GET', `/accounts/${accountId}/rules/lists/bulk_operations/${operationId}`);
+        const status = res.result?.status;
+        return status === 'completed' || status === 'failed' ? { status, error: res.result?.error } : { status: 'pending' };
+      } catch (error) {
+        if (error.status === 404) {
+          return { status: 'unknown' };
+        }
+        throw error;
+      }
+    },
+
+    /**
+     * Polls an operation until it finishes or the attempts run out (then 'pending').
      */
     async waitForOperation(accountId, operationId, { attempts = 5, delayMs = 1000 } = {}) {
-      if (!operationId) {
-        return { status: 'unknown' };
-      }
       for (let i = 0; i < attempts; i++) {
         if (i > 0) {
           await sleep(delayMs);
         }
-        const res = await call('GET', `/accounts/${accountId}/rules/lists/bulk_operations/${operationId}`);
-        const status = res.result?.status;
-        if (status === 'completed' || status === 'failed') {
-          return { status, error: res.result?.error };
+        const outcome = await this.getOperation(accountId, operationId);
+        if (outcome.status !== 'pending') {
+          return outcome;
         }
       }
       return { status: 'pending' };
@@ -147,6 +160,7 @@ export function createClient({ token, fetch: doFetch = globalThis.fetch, base = 
     async firewallEvents(zoneId, { since, until, ruleIds, limit = 1000, maxPages = 5 }) {
       const events = [];
       let from = since;
+      let truncated = false;
       for (let page = 0; page < maxPages; page++) {
         const data = await graphql(EVENTS_QUERY, { zone: zoneId, since: from, until, rules: ruleIds, limit });
         const zone = data?.viewer?.zones?.[0];
@@ -156,13 +170,19 @@ export function createClient({ token, fetch: doFetch = globalThis.fetch, base = 
         const batch = zone.firewallEventsAdaptive || [];
         events.push(...batch);
         if (batch.length < limit) {
-          return { events, truncated: false };
+          return { events, truncated };
         }
         const last = batch[batch.length - 1].datetime;
         if (last === from) {
-          return { events, truncated: true }; // A whole page within one second: cannot advance safely.
+          // A whole page within one second: skip the rest of that second and keep going.
+          truncated = true;
+          from = new Date(Date.parse(last) + 1000).toISOString();
+        } else {
+          from = last; // Inclusive: boundary events may repeat; the planner deduplicates per source.
         }
-        from = last; // Inclusive: boundary events may repeat; the planner deduplicates per source.
+        if (Date.parse(from) >= Date.parse(until)) {
+          return { events, truncated };
+        }
       }
       return { events, truncated: true };
     },

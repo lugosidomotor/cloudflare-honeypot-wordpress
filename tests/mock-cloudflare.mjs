@@ -1,7 +1,8 @@
 /**
  * In-memory stand-in for the parts of the Cloudflare API this project uses (lists, list items, bulk
- * operation status, custom rules entrypoint, GraphQL security events). List writes are asynchronous like
- * the real API: they stay "pending" for `opPolls` status checks before being applied (or failing).
+ * operation status, custom rules entrypoint, zone plan, GraphQL security events). List writes are
+ * asynchronous like the real API: they stay "pending" for `opPolls` status checks before being applied (or
+ * failing). Like the real API, appending an IP that is already listed replaces that entry and its comment.
  */
 let seq = 0;
 const id = () => (++seq).toString(16).padStart(32, '0');
@@ -9,6 +10,8 @@ const id = () => (++seq).toString(16).padStart(32, '0');
 export function mockCloudflare({
   items = [],
   allowItems = [],
+  permanentItems = [],
+  plan = 'pro',
   events = [],
   lists = null,
   rules = null,
@@ -22,9 +25,10 @@ export function mockCloudflare({
   const state = {
     lists: lists ?? [
       { id: 'list1', name: 'honeypot_ban', kind: 'ip', description: 'Sources that hit the honeypot trap.', num_items: items.length },
+      { id: 'perm1', name: 'honeypot_permanent', kind: 'ip', description: 'Permanent bans.', num_items: permanentItems.length },
       { id: 'allow1', name: 'honeypot_allow', kind: 'ip', description: 'Never banned.', num_items: allowItems.length },
     ],
-    items: { list1: items.map((i) => ({ ...i })), allow1: allowItems.map((i) => ({ ...i })) },
+    items: { list1: items.map((i) => ({ ...i })), perm1: permanentItems.map((i) => ({ ...i })), allow1: allowItems.map((i) => ({ ...i })) },
     ruleset: rules ? { id: 'rs1', rules: rules.map((r) => ({ ...r })) } : null,
     operations: new Map(),
     calls: [],
@@ -141,7 +145,18 @@ export function mockCloudflare({
         return fail(400, 10000, failWrites);
       }
       if (method === 'POST') {
-        return reply({ operation_id: queue(() => state.items[listId].push(...body.map((i) => ({ id: id(), ...i })))) });
+        return reply({
+          operation_id: queue(() => {
+            for (const item of body) {
+              const at = state.items[listId].findIndex((i) => i.ip === item.ip);
+              if (at >= 0) {
+                state.items[listId][at] = { ...state.items[listId][at], ...item }; // replaces the comment
+              } else {
+                state.items[listId].push({ id: id(), ...item });
+              }
+            }
+          }),
+        });
       }
       if (method === 'DELETE') {
         const gone = new Set(body.items.map((i) => i.id));
@@ -150,6 +165,9 @@ export function mockCloudflare({
       return fail(405, 10000, `${method} not allowed on list items in this mock`);
     }
 
+    if (/^\/zones\/[^/]+$/.test(path) && method === 'GET') {
+      return plan ? reply({ id: 'zone', plan: { legacy_id: plan, name: `${plan} Website` } }) : fail(403, 9109, 'Unauthorized to access requested resource');
+    }
     if (/^\/zones\/[^/]+\/rulesets\/phases\/http_request_firewall_custom\/entrypoint$/.test(path)) {
       if (method === 'GET') {
         return state.ruleset ? reply(state.ruleset) : fail(404, 10003, 'could not find entrypoint ruleset');

@@ -3,7 +3,7 @@
  * equivalent JavaScript classifier, so the false-positive tests check exactly what is deployed.
  *
  * Only operators available on every Cloudflare plan are used (no regular expressions, which need
- * Business or higher): contains, wildcard (case-insensitive, whole-path match), starts_with(), lower().
+ * Business or higher): contains, wildcard (case-insensitive, whole-path match), starts_with(), ends_with(), lower().
  *
  * Two tiers and two rules:
  *   trap_ban    ban-tier paths from anyone except verified bots → edge 404; its events feed the ban list
@@ -11,7 +11,7 @@
  */
 
 const FIELD = 'http.request.uri.path';
-const TYPES = new Set(['prefix', 'contains', 'wildcard']);
+const TYPES = new Set(['prefix', 'suffix', 'contains', 'wildcard']);
 const TIERS = ['ban', 'block'];
 
 function literal(value) {
@@ -73,6 +73,8 @@ export function tierCondition(tier) {
     const value = p.lower ? p.value.toLowerCase() : p.value;
     if (p.type === 'prefix') {
       parts.push(`starts_with(${field}, ${literal(value)})`);
+    } else if (p.type === 'suffix') {
+      parts.push(`ends_with(${field}, ${literal(value)})`);
     } else if (p.type === 'contains') {
       parts.push(`${field} contains ${literal(value)}`);
     } else {
@@ -120,6 +122,9 @@ function tierMatches(path, tier) {
     const value = p.lower ? p.value.toLowerCase() : p.value;
     if (p.type === 'prefix') {
       return subject.startsWith(value);
+    }
+    if (p.type === 'suffix') {
+      return subject.endsWith(value);
     }
     if (p.type === 'contains') {
       return subject.includes(value);
