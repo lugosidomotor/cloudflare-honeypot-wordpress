@@ -1,9 +1,14 @@
 /**
- * Pure planning logic: given the current ban list and the latest trap events, decide the single list
- * operation for this run. Cloudflare allows one pending bulk operation per account, so every run
- * performs at most one write: append, delete, or (when both are needed) a full replace.
+ * Pure planning logic: given the current ban list, the allowlist and the latest trap events, decide the
+ * single list operation for this run.
+ *
+ * - Cloudflare allows one pending bulk operation per account, so a run writes at most once.
+ * - The list is never replaced as a whole: additions and removals are separate operations, so entries
+ *   added by hand in the meantime can never be lost. Additions (security) go first; when both are
+ *   pending, every 10th minute is a removal turn so expiries cannot starve.
+ * - Only entries carrying this tool's comment are ever removed.
  */
-import { banTarget, covers, parseCidr } from './ip.mjs';
+import { banTarget, buildIndex, covers, formatCidr, overlaps, parseCidr, parseIp } from './ip.mjs';
 
 const PREFIX = 'honeypot v1 ';
 
@@ -43,43 +48,70 @@ export function parseComment(comment) {
 }
 
 /**
- * @param {object} input
- * @param {Array<{id:string, ip:string, comment?:string}>} input.items  current list items
- * @param {Array<{clientIP:string, datetime:string, clientRequestPath?:string, clientCountryName?:string, clientAsn?:string}>} input.events
- * @param {number} input.now           ms
- * @param {number} input.ttlHours
- * @param {Array} input.allow          parsed allowlist CIDRs (never banned)
- * @param {number} input.maxItems      upper bound for the list size
- * @param {number} input.v6Prefix      IPv6 ban granularity
+ * True on the minutes when pending removals take precedence over pending additions.
  */
-export function computePlan({ items, events, now, ttlHours, allow = [], maxItems = 5000, v6Prefix = 64 }) {
-  const stats = { events: events.length, fresh: 0, expired: 0, evicted: 0, skippedAllowlist: 0, skippedListed: 0, skippedInvalid: 0 };
+export function isRemovalTurn(now) {
+  return Math.floor(now / 60e3) % 10 === 0;
+}
+
+/**
+ * @param {object} input
+ * @param {Array<{id:string, ip:string, comment?:string}>} input.items  current ban list items
+ * @param {Array<object>} input.events   trap events (clientIP, datetime, clientRequestPath, clientCountryName, clientAsn)
+ * @param {Array<object>} input.allow    parsed allowlist CIDRs: never banned, overlapping bans are lifted
+ * @param {number} input.now             ms
+ * @param {number} input.ttlHours
+ * @param {number} input.lookbackMinutes the event window; an entry is removed only once its expiry is
+ *                                       older than the window, so its own old events cannot re-ban it
+ * @param {number} input.maxItems
+ * @param {number} input.v6Prefix        IPv6 ban granularity (narrowed to /128 when it would touch the allowlist)
+ */
+export function computePlan({ items, events, allow = [], now, ttlHours, lookbackMinutes = 10, maxItems = 2000, v6Prefix = 64 }) {
+  const stats = { events: events.length, fresh: 0, narrowed: 0, skippedAllowlist: 0, skippedListed: 0, skippedInvalid: 0, expired: 0, allowlisted: 0, evicted: 0 };
   const listed = items.map((item) => ({ item, cidr: parseCidr(item.ip), meta: parseComment(item.comment) }));
 
-  const expired = listed.filter((l) => l.meta && l.meta.until <= now);
-  const expiredIds = new Set(expired.map((l) => l.item.id));
-  const active = listed.filter((l) => !expiredIds.has(l.item.id));
-  stats.expired = expired.length;
+  // Removals (managed entries only).
+  const removals = new Map();
+  for (const l of listed) {
+    if (!l.meta) {
+      continue;
+    }
+    if (l.cidr && allow.some((a) => overlaps(a, l.cidr))) {
+      removals.set(l.item.id, 'allowlisted');
+    } else if (l.meta.until + lookbackMinutes * 60e3 <= now) {
+      removals.set(l.item.id, 'expired');
+    }
+  }
 
-  // New offenders, one entry per ban target (IPv4 address / IPv6 network).
+  // Entries still in force (expired ones stay "listed" until they are actually deleted).
+  const index = buildIndex(listed.filter((l) => removals.get(l.item.id) !== 'allowlisted').map((l) => l.cidr));
+
+  // New offenders, one entry per ban target.
   const fresh = new Map();
   for (const e of events) {
-    const target = banTarget(e.clientIP, v6Prefix);
-    if (!target) {
+    const parsed = parseIp(e.clientIP);
+    let target = banTarget(e.clientIP, v6Prefix);
+    if (!parsed || !target) {
       stats.skippedInvalid++;
       continue;
     }
-    if (allow.some((c) => covers(c, e.clientIP))) {
+    if (allow.some((a) => covers(a, e.clientIP))) {
       stats.skippedAllowlist++;
       continue;
     }
-    if (active.some((l) => l.cidr && covers(l.cidr, target.cidr))) {
+    if (allow.some((a) => overlaps(a, target.cidr))) {
+      // The /64 would also cover an allowlisted address: ban this single address only.
+      const single = { v: parsed.v, bits: parsed.v === 4 ? 32 : 128, net: parsed.n };
+      target = { key: formatCidr(single), cidr: single };
+      stats.narrowed++;
+    }
+    if (index.covers(target.cidr)) {
       stats.skippedListed++;
       continue;
     }
-    const seen = fresh.get(target.key);
     const at = Date.parse(e.datetime);
     const when = Number.isFinite(at) ? at : now;
+    const seen = fresh.get(target.key);
     if (!seen) {
       fresh.set(target.key, { ip: target.key, first: when, hits: 1, path: e.clientRequestPath, country: e.clientCountryName, asn: e.clientAsn });
     } else {
@@ -89,37 +121,41 @@ export function computePlan({ items, events, now, ttlHours, allow = [], maxItems
       }
     }
   }
-
   const until = now + ttlHours * 3600e3;
   let add = [...fresh.values()].map((f) => ({ ip: f.ip, comment: formatComment({ ...f, until }) }));
   stats.fresh = add.length;
 
-  // Capacity: evict the managed entries that expire first, never manual ones.
-  let keep = active;
-  let evicted = [];
-  const overflow = keep.length + add.length - maxItems;
+  // Capacity: make room by evicting the managed entries that expire first (never manual ones).
+  const afterRemovals = items.length - removals.size;
+  const overflow = afterRemovals + add.length - maxItems;
   if (overflow > 0) {
-    const managed = keep.filter((l) => l.meta).sort((a, b) => a.meta.until - b.meta.until);
-    evicted = managed.slice(0, overflow);
-    const evictedIds = new Set(evicted.map((l) => l.item.id));
-    keep = keep.filter((l) => !evictedIds.has(l.item.id));
-    add = add.slice(0, Math.max(0, maxItems - keep.length));
+    const candidates = listed.filter((l) => l.meta && !removals.has(l.item.id)).sort((a, b) => a.meta.until - b.meta.until);
+    for (const l of candidates.slice(0, overflow)) {
+      removals.set(l.item.id, 'evicted');
+    }
   }
-  stats.evicted = evicted.length;
+  for (const reason of removals.values()) {
+    stats[reason]++;
+  }
 
-  const removeIds = [...expired, ...evicted].map((l) => l.item.id);
-  if (!add.length && !removeIds.length) {
-    return { op: 'none', add: [], removeIds: [], stats };
+  // Decide the one operation of this run.
+  const room = Math.max(0, maxItems - items.length);
+  const fitting = add.slice(0, room);
+  const result = (op, addItems, removeIds) => ({
+    op,
+    add: addItems,
+    removeIds,
+    pendingAdditions: add.length - addItems.length,
+    pendingRemovals: removals.size - removeIds.length,
+    stats,
+  });
+
+  const removeIds = [...removals.keys()];
+  if (fitting.length && (!removeIds.length || !isRemovalTurn(now))) {
+    return result('append', fitting, []);
   }
-  if (!removeIds.length) {
-    return { op: 'append', add, removeIds: [], stats };
+  if (removeIds.length) {
+    return result('delete', [], removeIds);
   }
-  if (!add.length) {
-    return { op: 'delete', add: [], removeIds, stats };
-  }
-  const replaceWith = [
-    ...keep.map((l) => (l.item.comment ? { ip: l.item.ip, comment: l.item.comment } : { ip: l.item.ip })),
-    ...add,
-  ];
-  return { op: 'replace', add, removeIds, replaceWith, stats };
+  return result('none', [], []);
 }

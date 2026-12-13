@@ -1,6 +1,8 @@
 # Copy to wrangler.toml (git-ignored), fill in the values printed by `node scripts/setup.mjs`, then:
 #   npx wrangler secret put CF_API_TOKEN
+#   npx wrangler secret put NOTIFY_URL        # optional, e.g. https://ntfy.sh/<your-secret-topic>
 #   npx wrangler deploy
+# Use a unique name per zone if you protect several sites from one account.
 name = "honeypot-sync"
 main = "index.mjs"
 compatibility_date = "2026-11-01"
@@ -14,18 +16,23 @@ crons = ["* * * * *"]
 ACCOUNT_ID = "your-account-id"
 ZONE_ID = "your-zone-id"
 LIST_ID = "printed-by-setup"
+ALLOW_LIST_ID = "printed-by-setup"
 TRAP_RULE_ID = "printed-by-setup"
-# Ban length; repeat offenders are banned again on their next trap hit after expiry.
-TTL_HOURS = "168"
-# Events window read on every run (overlapping windows are harmless).
+# Ban length; a repeat offender is banned again on its next trap hit after expiry.
+TTL_HOURS = "72"
+# Event window read on every run (overlapping windows are harmless).
 LOOKBACK_MINUTES = "10"
-# Upper bound for managed + manual entries (account limit: 10,000 items across all lists).
-MAX_ITEMS = "5000"
-# IPv6 sources are banned as /64 networks.
+# Upper bound for the ban list (account limit: 10,000 items across all lists; mind the Free plan's 10 ms CPU).
+MAX_ITEMS = "2000"
+# IPv6 sources are banned as /64 networks (a single /128 when the /64 would touch the allowlist).
 IPV6_PREFIX = "64"
-# Never banned, comma separated: your office / VPN, payment gateway callbacks, uptime monitors …
+# Pages of 1,000 events read per run.
+EVENT_PAGES = "5"
+# Consecutive failed runs before an alert is sent to NOTIFY_URL.
+ALERT_AFTER_FAILURES = "5"
+# Extra never-ban entries besides the honeypot_allow list, comma separated.
 ALLOWLIST = ""
-# Start with "true": computes and logs, writes nothing. Switch to "false" after reviewing the logs.
+# Fail-safe: only "false" enables writes. Start with "true", review the logs, then switch.
 DRY_RUN = "true"
 
 [observability]
