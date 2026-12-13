@@ -108,13 +108,27 @@ test('capacity: never exceeds the limit even when only manual entries remain', (
   assert.equal(plan.pendingAdditions, 1);
 });
 
-test('performance: 5,000 bans × 1,000 events plans in linear time', () => {
-  const items = Array.from({ length: 5000 }, (_, i) => managed(`i${i}`, `10.${(i >> 16) & 255}.${(i >> 8) & 255}.${i & 255}`, 10 * HOUR));
-  const events = Array.from({ length: 1000 }, (_, i) => ev(i % 2 ? `198.18.${(i >> 8) & 255}.${i & 255}` : `2001:db8:${i.toString(16)}::1`));
-  computePlan({ ...base, maxItems: 10000, items, events });
-  const started = performance.now();
-  const plan = computePlan({ ...base, maxItems: 10000, items, events });
-  const elapsed = performance.now() - started;
-  assert.equal(plan.add.length, 1000);
-  assert.ok(elapsed < 150, `took ${elapsed.toFixed(1)} ms (quadratic version: ~250 ms)`);
+test('performance: planning time grows linearly (10× more bans and events → far less than 100× the time)', () => {
+  const build = (bans, hits) => ({
+    ...base,
+    maxItems: 10000,
+    items: Array.from({ length: bans }, (_, i) => managed(`i${i}`, `10.${(i >> 16) & 255}.${(i >> 8) & 255}.${i & 255}`, 10 * HOUR)),
+    events: Array.from({ length: hits }, (_, i) => ev(i % 2 ? `198.18.${(i >> 8) & 255}.${i & 255}` : `2001:db8:${i.toString(16)}::1`)),
+  });
+  const median = (input) => {
+    const times = [];
+    for (let i = 0; i < 7; i++) {
+      const started = performance.now();
+      computePlan(input);
+      times.push(performance.now() - started);
+    }
+    return times.sort((a, b) => a - b)[3];
+  };
+  const small = build(500, 100);
+  const large = build(5000, 1000);
+  computePlan(small);
+  computePlan(large);
+  const ratio = median(large) / Math.max(median(small), 0.05);
+  assert.equal(computePlan(large).add.length, 1000);
+  assert.ok(ratio < 40, `10× input took ${ratio.toFixed(1)}× the time (linear ≈ 10×, the old quadratic planner ≈ 100×)`);
 });
